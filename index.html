@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neon BZ Reaction — interactive chemical oscillator</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#050505; color:#ccc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #ui {
+      position:absolute; top:10px; left:10px; width:300px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:12px; font-size:13px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    h2 { margin:0 0 8px 0; font-size:16px; color:#0ff; text-shadow:0 0 8px #0ff; }
+    .row { display:flex; justify-content:space-between; margin:6px 0; }
+    label { color:#aaa; }
+    input[type="range"] { width:180px; }
+    .val { color:#0f0; min-width:40px; text-align:right; }
+    button {
+      width:100%; margin:4px 0; padding:8px; background:#111; color:#0ff;
+      border:1px solid #0ff; border-radius:4px; cursor:pointer; font-size:13px;
+      box-shadow:0 0 6px rgba(0,255,255,0.3);
+    }
+    button:hover { background:#022; }
+    #stats {
+      position:absolute; top:10px; right:10px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:10px 14px; font-size:12px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    #hint {
+      position:absolute; bottom:10px; left:0; right:0; text-align:center;
+      font-size:12px; color:#666; pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Neon BZ Reaction</h2>
+  <div class="row"><label>Diffusion (v)</label><input id="Dv" type="range" min="1" max="100" value="20"><span class="val" id="v-Dv">0.20</span></div>
+  <div class="row"><label>Diffusion (w)</label><input id="Dw" type="range" min="1" max="100" value="10"><span class="val" id="v-Dw">0.10</span></div>
+  <div class="row"><label>Epsilon (ε)</label><input id="eps" type="range" min="10" max="200" value="80"><span class="val" id="v-eps">0.08</span></div>
+  <div class="row"><label>Beta (β)</label><input id="beta" type="range" min="10" max="150" value="80"><span class="val" id="v-beta">0.80</span></div>
+  <div class="row"><label>Stimulus</label><input id="stim" type="range" min="10" max="200" value="100"><span class="val" id="v-stim">1.0</span></div>
+  <div class="row"><label>Color mode</label><input id="colorMode" type="range" min="0" max="3" value="0"><span class="val" id="v-colorMode">0</span></div>
+  <button id="clear">Clear / Randomize</button>
+  <button id="reset">Reset Parameters</button>
+</div>
+<div id="stats">
+  FPS: <span id="fps">0</span><br>
+  Grid: <span id="gridSize">0×0</span><br>
+  Cells: <span id="cellCount">0</span>
+</div>
+<div id="hint">Click to stimulate (spiral seeds) • Drag to paint</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W, H;
+  const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  // Grid parameters
+  const CellSize = 4; // each cell = 4 screen pixels
+  let gridW = Math.ceil(W / CellSize);
+  let gridH = Math.ceil(H / CellSize);
+  const N = gridW * gridH;
+
+  // Fields
+  let v = new Float32Array(N); // fast variable
+  let w = new Float32Array(N); // slow recovery
+  let newV = new Float32Array(N);
+  let newW = new Float32Array(N);
+
+  // Parameters (normalized ranges)
+  const p = {
+    Dv: 0.20,   // diffusion of v
+    Dw: 0.10,   // diffusion of w
+    eps: 0.08,  // epsilon
+    beta: 0.80, // beta
+    stim: 1.0,  // stimulus amplitude
+    colorMode: 0, // 0=cyan,1=magenta,2=rainbow,3=fire
+  };
+
+  // Offscreen grid canvas for fast scaling
+  const gridCanvas = document.createElement('canvas');
+  const gctx = gridCanvas.getContext('2d');
+
+  // UI bindings
+  const bind = (id, target, prop, transform=v=>v) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      target[prop] = transform(parseFloat(el.value));
+      document.getElementById('v-'+id).textContent = el.value.replace(/^(\d+)$/, (m,d)=>d<10? '0.'+d : '0.'+d); // simple: we'll format manually
+    });
+  };
+  // With formatting:
+  const bindFmt = (id, target, prop, digits=2) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      const val = parseFloat(el.value);
+      target[prop] = val / Math.pow(10,digits);
+      document.getElementById('v-'+id).textContent = (val / Math.pow(10,digits)).toFixed(digits);
+    });
+  };
+  bindFmt('Dv', p, 'Dv', 2);
+  bindFmt('Dw', p, 'Dw', 2);
+  bindFmt('eps', p, 'eps', 2);
+  bindFmt('beta', p, 'beta', 2);
+  bindFmt('stim', p, 'stim', 1);
+  bind('colorMode', p, 'colorMode', v=>Math.round(v));
+
+  document.getElementById('clear').onclick = randomize;
+  document.getElementById('reset').onclick = () => {
+    // reset to defaults
+    p.Dv=0.20; p.Dw=0.10; p.eps=0.08; p.beta=0.80; p.stim=1.0; p.colorMode=0;
+    // update inputs
+    setInput('Dv', 20); setInput('Dw', 10); setInput('eps', 80); setInput('beta', 80); setInput('stim', 100); setInput('colorMode', 0);
+    randomize();
+  };
+  function setInput(id, val) {
+    const el = document.getElementById(id);
+    el.value = val;
+    // also update displayed
+    // compute display based on digits? For now just simplistic: the bindFmt already does format on input, but we can just trigger input event?
+    el.dispatchEvent(new Event('input'));
+  }
+
+  // Stats
+  function updateStats() {
+    document.getElementById('gridSize').textContent = `${gridW}×${gridH}`;
+    document.getElementById('cellCount').textContent = N.toLocaleString();
+  }
+  updateStats();
+
+  // Initialization
+  function randomize() {
+    // Small noise around steady state plus a small excited square in center to trigger spirals
+    const cx = Math.floor(gridW/2), cy = Math.floor(gridH/2);
+    const r = Math.min(gridW,gridH)/10;
+    for(let i=0; i<N; i++) {
+      v[i] = (Math.random()*0.2 - 0.1); // small noise
+      w[i] = 0.0; // start low
+    }
+    // Excite a square in center
+    for(let dy=-2; dy<=2; dy++) {
+      for(let dx=-2; dx<=2; dx++) {
+        const x = cx+dx, y = cy+dy;
+        if(x>=0 && x<gridW && y>=0 && y<gridH) {
+          v[y*gridW + x] = 1.0;
+        }
+      }
+    }
+  }
+  randomize();
+
+  // Stimulus brush
+  let mouseDown = false;
+  let lastMouse = {x:0, y:0};
+  canvas.addEventListener('mousedown', e => {
+    if(e.button===0) { mouseDown=true; lastMouse={x:e.clientX, y:e.clientY}; stimulate(e.clientX, e.clientY); }
+  });
+  window.addEventListener('mouseup', () => mouseDown=false);
+  canvas.addEventListener('mousemove', e => {
+    if(mouseDown) {
+      stimulate(e.clientX, e.clientY);
+      lastMouse={x:e.clientX, y:e.clientY};
+    }
+  });
+  // Right-click clear?
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+  function stimulate(screenX, screenY) {
+    // Convert to grid cell
+    const gx = Math.floor(screenX / CellSize);
+    const gy = Math.floor(screenY / CellSize);
+    const radius = 3;
+    const strength = p.stim;
+    for(let dy=-radius; dy<=radius; dy++) {
+      for(let dx=-radius; dx<=radius; dx++) {
+        const x = gx+dx, y = gy+dy;
+        if(x>=0 && x<gridW && y>=0 && y<gridH) {
+          v[y*gridW + x] += strength;
+        }
+      }
+    }
+  }
+
+  // Laplacian helper (toroidal wrap)
+  function laplacian(arr, x, y) {
+    const w = gridW, h = gridH;
+    const up = (y-1+h)%h;
+    const down = (y+1)%h;
+    const left = (x-1+w)%w;
+    const right = (x+1)%w;
+    return arr[up*w + x] + arr[down*w + x] + arr[y*w + left] + arr[y*w + right] - 4*arr[y*w + x];
+  }
+
+  // Color mapping
+  // We'll compute a 256-entry palette for v values in a range.
+  const vmin = -0.8, vmax = 1.2;
+  function mapColor(vval, mode) {
+    // Normalize
+    let t = (vval - vmin) / (vmax - vmin);
+    if(t < 0) t = 0; if(t>1) t=1;
+    // map to lightness and possibly hue shift
+    let h, s, l;
+    if(mode===0) { // cyan
+      h = 180; s = 100; l = 20 + t*60; // from 20% to 80% lightness
+    } else if(mode===1) { // magenta
+      h = 300; s = 100; l = 20 + t*60;
+    } else if(mode===2) { // rainbow (cycle hue based on t and time)
+      // will handle outside with time offset
+      h = (t*360 + (frameCount % 360)) % 360; s = 100; l = 50;
+    } else { // fire
+      // hue from yellow to red
+      h = 60 - t*60; // 60 (yellow) to 0 (red)
+      s = 100; l = 30 + t*50;
+    }
+    // Convert HSL to RGB simple approximation (We'll use a small lookup? but per-pixel would be heavy)
+    // Instead, we can compute using a small cache for v values? But we have many pixels. But we can compute quickly.
+    // Use a function: hslToRgb
+    // However doing this for each cell each frame for up to 40k cells is expensive but manageable in JS if optimized.
+    // Let's precompute a 256-entry palette for the current mode?
+    // We'll recompute palette when mode or parameters that affect mapping change. For now compute per cell might be okay if we use fast math.
+    // Better to create a Uint8Array palette of size 256 with precomputed RGBA and map v to index via t*255. But t is continuous. We can quantize to 256.
+    // Let's update palette on mode change.
+    return null; // not used directly
+  }
+
+  // Build palette for current mode
+  let palette = new Uint32Array(256); // 32-bit ABGR? Actually Little-endian: 0xAABBGGRR?
+  function buildPalette() {
+    for(let i=0; i<256; i++) {
+      let t = i/255;
+      let h, s, l;
+      if(p.colorMode===0) { h=180; s=100; l=20+t*60; }
+      else if(p.colorMode===1) { h=300; s=100; l=20+t*60; }
+      else if(p.colorMode===2) { h = (t*360 + (frameCount % 360))%360; s=100; l=50; }
+      else { h=60-t*60; s=100; l=30+t*50; }
+      const [r,g,b] = hslToRgb(h/360, s/100, l/100);
+      // pack into 32-bit as 0xFFRRGGBB? Actually canvas ImageData uses RGBA order in Uint8ClampedArray; we are building Uint32 for direct assignment.
+      // But easier: use ImageData.set and push r,g,b,a individually.
+      // So not using Uint32.
+    }
+  }
+
+  function hslToRgb(h, s, l) {
+    let r, g, b;
+    if(s === 0) { r=g=b=l; }
+    else {
+      const hue2rgb = (p, q, t) => {
+        if(t < 0) t += 1;
+        if(t > 1) t -= 1;
+        if(t < 1/6) return p + (q - p)*6*t;
+        if(t < 1/2) return q;
+        if(t < 2/3) return p + (q - p)*(2/3 - t)*6;
+        return p;
+      };
+      const q = l < 0.5 ? l*(1+s) : l+s - l*s;
+      const p = 2*l - q;
+      r = hue2rgb(p, q, h + 1/3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1/3);
+    }
+    return [Math.round(r*255), Math.round(g*255), Math.round(b*255)];
+  }
+
+  // We'll not precompute; we'll compute per frame per pixel but that's heavy. Instead compute color for each cell via direct HSL to RGB using a small function, but still 40k calls per frame may be okay (40k * maybe 20 operations = 800k ops). Might be okay on modern JS engines.
+
+  // Let's implement direct per pixel in the inner loop where we build imageData.
+
+  // Prepare imageData for gridCanvas
+  gridCanvas.width = gridW; gridCanvas.height = gridH;
+  const imgData = gctx.createImageData(gridW, gridH);
+  const data = imgData.data; // Uint8ClampedArray
+
+  // Simulation dt
+  const dt = 0.5; // time step
+
+  // Stats
+  let lastTime = performance.now();
+  let frameCount = 0;
+  let fpsAccum = 0;
+
+  function update() {
+    // Compute laplacian and update all cells
+    // We'll compute into newV, newW arrays
+    const Dv = p.Dv, Dw = p.Dw, eps = p.eps, beta = p.beta;
+    const wdt = dt * eps;
+    const vdt = dt;
+    const N = v.length;
+    for(let i=0; i<N; i++) {
+      // Compute indices for neighbors with wrap
+      const x = i % gridW;
+      const y = Math.floor(i / gridW);
+      const up = (y-1+gridH)%gridH * gridW + x;
+      const down = (y+1)%gridH * gridW + x;
+      const left = y*gridW + (x-1+gridW)%gridW;
+      const right = y*gridW + (x+1)%gridW;
+
+      const lapV = v[up] + v[down] + v[left] + v[right] - 4*v[i];
+      const lapW = w[up] + w[down] + w[left] + w[right] - 4*w[i];
+
+      // Reaction terms
+      const vVal = v[i];
+      const wVal = w[i];
+      // dv = Dv*lapV + v - v^3/3 - w + I
+      let I = 0;
+      // No continuous I; handled separately
+      let dv = Dv*lapV + vVal - vVal*vVal*vVal/3 - wVal + I;
+      let dw = eps*(vVal + beta - wVal); // gamma =1
+
+      // Euler update
+      let newVval = vVal + vdt * dv;
+      let newWval = wVal + wdt * dw;
+
+      // Clamp to avoid blowup (optional)
+      // if(newVval > 2) newVval = 2; if(newVval < -2) newVval = -2;
+      // if(newWval > 2) newWval = 2; if(newWval < -2) newWval = -2;
+
+      newV[i] = newVval;
+      newW[i] = newWval;
+    }
+
+    // Swap
+    let tmp = v; v = newV; newV = tmp;
+    tmp = w; w = newW; newW = tmp;
+  }
+
+  function draw() {
+    // Build imageData pixels
+    const N = v.length;
+    // For each cell, set 4 bytes
+    for(let i=0; i<N; i++) {
+      const val = v[i];
+      // Map to t
+      let t = (val - vmin) / (vmax - vmin);
+      if(t < 0) t = 0; if(t > 1) t = 1;
+      // Color based on mode
+      let r,g,b;
+      if(p.colorMode===0) { // cyan
+        // Lightness from 20% to 80%
+        const l = 0.2 + t*0.6;
+        // HSL to RGB for h=180, s=1, l
+        [r,g,b] = hslToRgb(0.5, 1, l);
+      } else if(p.colorMode===1) { // magenta
+        const l = 0.2 + t*0.6;
+        [r,g,b] = hslToRgb(0.833, 1, l); // 300/360 = 0.833
+      } else if(p.colorMode===2) { // rainbow
+        const h = (t*360 + (frameCount % 360)) / 360;
+        [r,g,b] = hslToRgb(h%1, 1, 0.5);
+      } else { // fire
+        // hue from 60 to 0 (yellow to red)
+        const h = (0.166*(1-t)).toFixed(3); // 60/360=0.166
+        const l = 0.3 + t*0.5;
+        [r,g,b] = hslToRgb(h, 1, l);
+      }
+      const idx = i*4;
+      data[idx] = r;
+      data[idx+1] = g;
+      data[idx+2] = b;
+      data[idx+3] = 255;
+    }
+
+    // Put to gridCanvas
+    gctx.putImageData(imgData, 0, 0);
+
+    // Draw scaled to main
+    ctx.clearRect(0,0,W,H);
+    ctx.drawImage(gridCanvas, 0, 0, W, H);
+  }
+
+  function loop(now) {
+    const dt_ms = (now - lastTime);
+    lastTime = now;
+    const dt_sec = dt_ms / 1000;
+    frameCount++;
+    fpsAccum += dt_sec;
+    if(fpsAccum >= 1) {
+      document.getElementById('fps').textContent = frameCount;
+      frameCount = 0;
+      fpsAccum = 0;
+    }
+
+    update();
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
